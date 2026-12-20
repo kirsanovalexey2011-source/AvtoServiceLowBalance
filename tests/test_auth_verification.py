@@ -169,3 +169,23 @@ def test_email_code_is_consumed_after_maximum_failed_attempts(
         "purpose": "registration",
     })
     assert correct_code_after_lock.status_code == 400
+
+
+def test_login_requires_email_second_factor(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    mailbox: dict[str, str] = {}
+    monkeypatch.setattr(auth_module, "send_verification_email", lambda email, code, purpose: mailbox.__setitem__(email, code))
+    registered = client.post("/api/auth/register", json={"organization_name":"Garage","email":"twofactor@example.com","password":"strong-pass-123"})
+    assert registered.status_code == 201
+    client.post("/api/auth/logout")
+    rejected = client.post("/api/auth/login", json={"email":"twofactor@example.com","password":"wrong-pass"})
+    assert rejected.status_code == 401
+    requested = client.post("/api/auth/login", json={"email":"twofactor@example.com","password":"strong-pass-123"})
+    assert requested.status_code == 200
+    assert requested.json()["status"] == "code_sent"
+    assert client.get("/api/auth/me").status_code == 401
+    invalid = client.post("/api/auth/verify-login-code", json={"email":"twofactor@example.com","code":"000000"})
+    assert invalid.status_code == 400
+    verified = client.post("/api/auth/verify-login-code", json={"email":"twofactor@example.com","code":mailbox["twofactor@example.com"]})
+    assert verified.status_code == 200
+    assert verified.json()["authenticated"] is True
+    assert client.get("/api/auth/me").status_code == 200
