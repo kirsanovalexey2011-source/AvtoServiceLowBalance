@@ -5,6 +5,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 from app.main import app
+import app.api.auth as auth_module
 from app.api.deps import get_db
 from app.db.base import Base
 
@@ -34,7 +35,14 @@ def test_register_login_and_duplicate_email(client: TestClient) -> None:
     assert client.get("/api/auth/me").status_code == 200
     assert client.post("/api/auth/logout").status_code == 200
     assert client.get("/api/auth/me").status_code == 401
-    assert client.post("/api/auth/login", json={"email": payload["email"], "password": payload["password"]}).status_code == 200
+    mailbox: dict[str, str] = {}
+    auth_module.send_verification_email = lambda email, code, purpose: mailbox.__setitem__(email, code)
+    login_requested = client.post("/api/auth/login", json={"email": payload["email"], "password": payload["password"]})
+    assert login_requested.status_code == 200
+    assert client.get("/api/auth/me").status_code == 401
+    login_verified = client.post("/api/auth/verify-login-code", json={"email": payload["email"], "code": mailbox[payload["email"]]})
+    assert login_verified.status_code == 200
+    assert client.get("/api/auth/me").status_code == 200
     assert client.post("/api/auth/register", json=payload).status_code == 409
     invalid_org = {**payload, "email": "blank@example.com", "organization_name": "   "}
     assert client.post("/api/auth/register", json=invalid_org).status_code == 422
