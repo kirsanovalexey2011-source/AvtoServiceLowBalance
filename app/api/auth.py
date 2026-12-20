@@ -334,19 +334,149 @@ def register(request: Request, payload: RegisterIn, response: Response, db: Sess
     }
 
 
+class LoginCodeVerifyIn(BaseModel):
+    email: EmailStr
+    code: str = Field(pattern=r"^\\d{6}$")
+
+
 @router.post("/login")
-@limiter.limit("10/minute")
+@limiter.limit("10/hour")
 def login(request: Request, payload: LoginIn, response: Response, db: Session = Depends(get_db)):
+    """Validate credentials and send a second-factor code; do not create a session yet."""
     email = str(payload.email).strip().lower()
     user = db.scalar(select(User).where(User.email == email))
-    if not user or not verify_password(payload.password, user.password_hash):
+    if not user or not user.is_active or not verify_password(payload.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Неверная почта или пароль")
+
+    now = utcnow()
+    latest = db.scalar(select(EmailVerification).where(
+        EmailVerification.email == email,
+        EmailVerification.purpose == "login",
+    ).order_by(EmailVerification.created_at.desc()).limit(1))
+    if latest and not _is_expired(latest.created_at + timedelta(seconds=60)):
+        raise HTTPException(status_code=429, detail="Новый код можно запросить через минуту")
+
+    recent_count = db.scalar(select(func.count(EmailVerification.id)).where(
+        EmailVerification.email == email,
+        EmailVerification.purpose == "login",
+        EmailVerification.created_at >= now - timedelta(hours=1),
+    )) or 0
+    if recent_count >= 5:
+        raise HTTPException(status_code=429, detail="Лимит отправки кодов исчерпан. Попробуйте позже")
+
+    for previous in db.scalars(select(EmailVerification).where(
+        EmailVerification.email == email,
+        EmailVerification.purpose == "login",
+        EmailVerification.consumed_at.is_(None),
+    )):
+        previous.consumed_at = now
+
+    code = f"{secrets.randbelow(900000) + 100000:06d}"
+    challenge = EmailVerification(
+        email=email,
+        purpose="login",
+        code_hash=_code_digest(email, "login", code),
+        expires_at=now + CODE_TTL,
+        created_at=now,
+    )
+    db.add(challenge)
+    db.commit()
+    db.refresh(challenge)
+    try:
+        send_verification_email(email, code, "login")
+    except Exception:
+        challenge.consumed_at = utcnow()
+        db.commit()
+        raise HTTPException(status_code=503, detail="Не удалось отправить код входа. Проверьте SMTP-настройки сервера")
+
+    return {
+        "status": "code_sent",
+        "expires_in_seconds": int(CODE_TTL.total_seconds()),
+        "message": "Код входа отправлен на вашу почту",
+    }
+
+
+@router.post("/verify-login-code")
+@limiter.limit("20/minute")
+def verify_login_code(
+    request: Request,
+    payload: LoginCodeVerifyIn,
+    response: Response,
+    db: Session = Depends(get_db),
+):
+    email = str(payload.email).strip().lower()
+    challenge = db.scalar(select(EmailVerification).where(
+        EmailVerification.email == email,
+        EmailVerification.purpose == "login",
+        EmailVerification.consumed_at.is_(None),
+    ).order_by(EmailVerification.created_at.desc()).limit(1))
+    if not challenge:
+        raise HTTPException(status_code=400, detail="Сначала запросите код входа")
+    if _is_expired(challenge.expires_at):
+        challenge.consumed_at = utcnow()
+        db.commit()
+        raise HTTPException(status_code=400, detail="Срок действия кода истёк. Запросите новый")
+    if challenge.attempts >= MAX_CODE_ATTEMPTS:
+        challenge.consumed_at = utcnow()
+        db.commit()
+        raise HTTPException(status_code=429, detail="Превышено число попыток. Запросите новый код")
+
+    expected = _code_digest(email, "login", payload.code)
+    if not hmac.compare_digest(challenge.code_hash, expected):
+        attempted_at = utcnow()
+        result = db.execute(
+            update(EmailVerification)
+            .where(
+                EmailVerification.id == challenge.id,
+                EmailVerification.consumed_at.is_(None),
+                EmailVerification.attempts < MAX_CODE_ATTEMPTS,
+            )
+            .values(
+                attempts=EmailVerification.attempts + 1,
+                consumed_at=case(
+                    (EmailVerification.attempts + 1 >= MAX_CODE_ATTEMPTS, attempted_at),
+                    else_=EmailVerification.consumed_at,
+                ),
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if result.rowcount != 1:
+            db.rollback()
+            raise HTTPException(status_code=400, detail="Код уже использован или заблокирован")
+        attempts = db.scalar(select(EmailVerification.attempts).where(EmailVerification.id == challenge.id))
+        db.commit()
+        if attempts >= MAX_CODE_ATTEMPTS:
+            raise HTTPException(status_code=429, detail="Превышено число попыток. Запросите новый код")
+        raise HTTPException(status_code=400, detail="Неверный код")
+
+    verified_at = utcnow()
+    result = db.execute(
+        update(EmailVerification)
+        .where(
+            EmailVerification.id == challenge.id,
+            EmailVerification.consumed_at.is_(None),
+            EmailVerification.expires_at > verified_at,
+            EmailVerification.attempts < MAX_CODE_ATTEMPTS,
+        )
+        .values(verified_at=verified_at, consumed_at=verified_at)
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount != 1:
+        db.rollback()
+        raise HTTPException(status_code=400, detail="Код уже использован или истёк")
+
+    user = db.scalar(select(User).where(User.email == email, User.is_active.is_(True)))
+    if not user:
+        db.rollback()
+        raise HTTPException(status_code=401, detail="Аккаунт недоступен")
+    db.commit()
     set_session(response, user.id)
     return {
         "id": user.id,
         "email": user.email,
         "organization": user.organization.name,
         "email_verified": user.email_verified_at is not None,
+        "authenticated": True,
     }
 
 
