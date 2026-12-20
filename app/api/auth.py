@@ -336,7 +336,7 @@ def register(request: Request, payload: RegisterIn, response: Response, db: Sess
 
 class LoginCodeVerifyIn(BaseModel):
     email: EmailStr
-    code: str = Field(pattern=r"^\\d{6}$")
+    code: str = Field(pattern=r"^\d{6}$")
 
 
 @router.post("/login")
