@@ -27,7 +27,7 @@ def client() -> Generator[TestClient, None, None]:
     Base.metadata.drop_all(bind=engine)
     engine.dispose()
 
-def test_register_login_and_duplicate_email(client: TestClient) -> None:
+def test_register_login_and_duplicate_email(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     payload = {"organization_name": "Тестовый автосервис", "email": "owner@example.com", "password": "strong-pass-123"}
     response = client.post("/api/auth/register", json=payload)
     assert response.status_code == 201
@@ -36,7 +36,7 @@ def test_register_login_and_duplicate_email(client: TestClient) -> None:
     assert client.post("/api/auth/logout").status_code == 200
     assert client.get("/api/auth/me").status_code == 401
     mailbox: dict[str, str] = {}
-    auth_module.send_verification_email = lambda email, code, purpose: mailbox.__setitem__(email, code)
+    monkeypatch.setattr(auth_module, "send_verification_email", lambda email, code, purpose: mailbox.__setitem__(email, code))
     login_requested = client.post("/api/auth/login", json={"email": payload["email"], "password": payload["password"]})
     assert login_requested.status_code == 200
     assert client.get("/api/auth/me").status_code == 401
